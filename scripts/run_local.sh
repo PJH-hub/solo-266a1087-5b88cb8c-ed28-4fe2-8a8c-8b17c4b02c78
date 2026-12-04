@@ -29,5 +29,6 @@ CACHE_PID=$!
 echo "origin  http://127.0.0.1:${ORIGIN_PORT}  (pid ${ORIGIN_PID})"
 echo "cache   http://127.0.0.1:${CACHE_PORT}  (pid ${CACHE_PID})"
 echo "example: python3 examples/api_example.py --origin http://127.0.0.1:${ORIGIN_PORT} --cache http://127.0.0.1:${CACHE_PORT}"
+echo "concur:  python3 examples/concurrency_example.py --origin http://127.0.0.1:${ORIGIN_PORT} --cache http://127.0.0.1:${CACHE_PORT}"
 echo "curl:    bash examples/curl_walkthrough.sh"
 wait -n "$ORIGIN_PID" "$CACHE_PID"

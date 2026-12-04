@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.cache_store import CacheStore
+from app.cache_store import CacheEvictedError, CacheStore
 
 
 def _seg(lo, hi, fill=b"x", total=100):
@@ -72,3 +72,79 @@ def test_keys_are_file_and_etag_specific():
 
 def test_evict_missing_returns_zero():
     assert CacheStore().evict("nope") == 0
+
+
+def test_commit_rejected_after_evict_of_same_key():
+    store = CacheStore()
+    store.commit_all("f", '"e1"', [(0, 9, b"A" * 10, 100)])
+    token = store.generation("f", '"e1"')
+    store.evict("f", '"e1"')
+    with pytest.raises(CacheEvictedError):
+        store.commit_all("f", '"e1"', [(20, 29, b"B" * 10, 100)], token=token)
+    assert store.get("f", '"e1"') is None
+
+
+def test_evict_tombstone_applies_to_never_cached_key():
+    store = CacheStore()
+    token = store.generation("f", '"e1"')  # captured before first fetch
+    store.evict("f", '"e1"')  # no entry exists yet; tombstone must still apply
+    with pytest.raises(CacheEvictedError):
+        store.commit_all("f", '"e1"', [(0, 9, b"A" * 10, 100)], token=token)
+    assert store.get("f", '"e1"') is None
+
+
+def test_file_wide_evict_blocks_every_etag_but_not_other_files():
+    store = CacheStore()
+    store.commit_all("f", '"e1"', [(0, 9, b"A" * 10, 100)])
+    token1 = store.generation("f", '"e1"')
+    token2 = store.generation("f", '"e2"')
+    token_other = store.generation("g", '"e1"')
+    store.evict("f")  # whole file, including keys with no entry
+    with pytest.raises(CacheEvictedError):
+        store.commit_all("f", '"e1"', [(20, 29, b"B" * 10, 100)], token=token1)
+    with pytest.raises(CacheEvictedError):
+        store.commit_all("f", '"e2"', [(0, 9, b"C" * 10, 100)], token=token2)
+    # A different file's captured token is unaffected.
+    store.commit_all("g", '"e1"', [(0, 9, b"D" * 10, 100)], token=token_other)
+    assert store.get("g", '"e1"') is not None
+
+
+def test_single_key_evict_does_not_block_other_etag_commit():
+    store = CacheStore()
+    store.commit_all("f", '"e1"', [(0, 9, b"A" * 10, 100)])
+    token2 = store.generation("f", '"e2"')
+    store.evict("f", '"e1"')
+    # e2's in-flight backfill may still commit; only e1 was cleared.
+    store.commit_all("f", '"e2"', [(0, 9, b"B" * 10, 100)], token=token2)
+    assert store.get("f", '"e2"') is not None
+    assert store.get("f", '"e1"') is None
+
+
+def test_clear_tombstones_inflight_commits():
+    store = CacheStore()
+    token = store.generation("f", '"e1"')
+    store.clear()
+    with pytest.raises(CacheEvictedError):
+        store.commit_all("f", '"e1"', [(0, 9, b"A" * 10, 100)], token=token)
+    assert store.entries_snapshot() == []
+
+
+def test_evict_keeps_lock_identity_for_inflight_request():
+    store = CacheStore()
+    lock = store.lock_for("f", '"e1"')
+    store.evict("f", '"e1"')
+    assert store.lock_for("f", '"e1"') is lock
+
+
+def test_read_covered_snapshots_only_intersecting_extents():
+    store = CacheStore()
+    store.commit_all(
+        "f", '"e1"', [_seg(10, 19, b"A"), _seg(40, 49, b"B")]
+    )
+    total, chunks = store.read_covered("f", '"e1"', 15, 45)
+    assert total == 100
+    assert [(a, b, data[:1]) for a, b, data in chunks] == [
+        (15, 19, b"A"),
+        (40, 45, b"B"),
+    ]
+    assert store.read_covered("f", '"missing"', 15, 45) == (None, [])

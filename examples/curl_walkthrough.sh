@@ -85,7 +85,32 @@ grep -iE 'HTTP/|ETag:|X-Cache-Status:|X-Origin-Requests:|X-Origin-Bytes:' "$TMP/
 run "curl -sS -D $TMP/h8 -o /dev/null -H 'Range: bytes=0-9999' -H 'If-Match: $E2' $CACHE/cache/clip.mp4"
 grep -iE 'HTTP/|X-Cache-Status:|X-Origin-Requests:' "$TMP/h8"
 
-say "9. 缓存与累计统计"
+say "9. 清除与在途补片交错：用 hold 把首次回源停在源站，DELETE 后再放行"
+run "curl -sS -X POST $ORIGIN/control/reset"
+run "curl -sS -X POST $CACHE/admin/reset"
+run "curl -sS -X POST -H 'Content-Type: application/json' -d '{\"times\":1,\"file\":\"clip.mp4\"}' $ORIGIN/control/hold"
+# Start a cold first fetch in the background; it will park at the origin.
+curl -sS -D "$TMP/h9" -o "$TMP/b9" -H 'Range: bytes=0-3999' -H "If-Match: $E1" \
+  "$CACHE/cache/clip.mp4" &
+GET_PID=$!
+echo "background GET pid=$GET_PID; waiting for origin to hold it..."
+for i in $(seq 1 200); do
+  HOLD="$(curl -sS "$ORIGIN/control/hold")"
+  case "$HOLD" in *'"reached": true'*|*'"reached":true'*) break ;; esac
+  sleep 0.02
+done
+echo "$HOLD"
+run "curl -sS -X DELETE '$CACHE/admin/cache/clip.mp4?etag=$E1'"
+run "curl -sS -X POST $ORIGIN/control/release"
+wait "$GET_PID"
+grep -iE 'HTTP/|Content-Range:|X-Cache-Status:|X-Origin-Requests:|X-Origin-Bytes:|X-Cache-Commit:' "$TMP/h9"
+echo "body bytes: $(wc -c < "$TMP/b9")  (no zero-fill expected)"
+run "curl -sS $CACHE/admin/cache"
+say "随后首次取片按冷缓存回源"
+run "curl -sS -D $TMP/h10 -o /dev/null -H 'Range: bytes=0-3999' -H \"If-Match: $E1\" $CACHE/cache/clip.mp4"
+grep -iE 'HTTP/|X-Cache-Status:|X-Origin-Requests:|X-Cache-Commit:' "$TMP/h10"
+
+say "10. 缓存与累计统计"
 run "curl -sS $CACHE/admin/cache | python3 -m json.tool | sed -n '1,60p'"
 run "curl -sS $CACHE/admin/stats | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[\"stats\"], indent=2, ensure_ascii=False))'"
 

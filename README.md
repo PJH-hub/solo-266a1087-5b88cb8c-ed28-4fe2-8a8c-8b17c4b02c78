@@ -51,14 +51,15 @@ app/
   origin_server.py   本地 HTTP 源：版本目录 + 换版/故障注入控制面
   cache_api.py       aiohttp 缓存 API 主端点与管理端点、指标
   metrics.py         进程内计数（请求/命中/回源次数/回源字节/节省比例）
-  scenario.py        46 项断言的端到端场景（示例与自测共用）
+  scenario.py        62 项断言的端到端场景（示例与自测共用）
 examples/
   api_example.py     可运行的 API 示例（断言式剧情，退出码反映成败）
+  concurrency_example.py 并发客户端 + DELETE 与在途补片交错的断言式示例
   curl_walkthrough.sh  curl 逐步演示脚本
 scripts/
-  selftest.py        一键自测：16 项核心逻辑 + 46 项端到端，进程内起双服务
+  selftest.py        一键自测：16 项核心逻辑 + 62 项端到端，进程内起双服务
   run_local.sh       不起 Docker，直接在本机启动 origin + cache
-tests/               pytest 单元/集成测试（34 项，含并发单回源）
+tests/               pytest 单元/集成测试（53 项，含并发单回源、清除竞态与响应拼接）
 Dockerfile           python:3.11-slim 镜像（非 root 运行）
 docker-compose.yml   origin / cache / demo(profile) / selftest(profile)
 requirements.txt     aiohttp
@@ -72,6 +73,9 @@ docker compose up --build
 
 # 另开终端：运行可运行的 API 示例（容器内访问 compose 网络）
 docker compose --profile demo run --rm demo
+
+# 并发示例（并发拖动窗口 + DELETE 与在途首次回源/部分命中交错）
+docker compose --profile demo run --rm concurrency
 
 # 运行完整自测（容器内自起进程内双服务，不依赖已启动的服务）
 docker compose --profile test run --rm selftest
@@ -94,9 +98,10 @@ python3 -m pip install --user -r requirements.txt   # 只需 aiohttp
 bash scripts/run_local.sh                           # 起 8081 源站 + 8080 缓存
 # 另一个终端：
 python3 examples/api_example.py                     # 默认指向 127.0.0.1:8081/8080
+python3 examples/concurrency_example.py             # 并发 + 清除竞态示例
 bash examples/curl_walkthrough.sh
 python3 scripts/selftest.py                         # 全自动自测（随机端口）
-python3 -m pytest tests/ -q                         # 34 项测试
+python3 -m pytest tests/ -q                         # 53 项测试
 ```
 
 ## 5. API 契约
@@ -122,7 +127,10 @@ python3 -m pytest tests/ -q                         # 34 项测试
   - `X-Origin-Requests`：本次请求实际发出的源站 HTTP 请求数（失败的尝试也计数）；
   - `X-Origin-Bytes`：本次从源站接收的响应正文总字节数（含失败响应体）；
   - `X-Merge-Overfetch-Bytes`：合并跨度中额外取回的已缓存字节数；
-  - `X-Cached-Requested-Bytes`：请求区间内由缓存满足的字节数。
+  - `X-Cached-Requested-Bytes`：请求区间内由缓存满足的字节数；
+  - `X-Cache-Commit`：本次补片的写回结果。`committed`（正常写入缓存）、
+    `not-needed`（完整命中，无需写回）、`skipped-evicted`（补片期间目标键被
+    `DELETE /admin/cache` 清除，响应仍返回校验过的字节，但不写回被清缓存）。
 
 失败响应 `502`（源站错误/核对不符/提交失败），JSON 体示例：
 
@@ -161,8 +169,15 @@ python3 -m pytest tests/ -q                         # 34 项测试
 
 - `GET /admin/stats`：累计计数 + 每个缓存键的稀疏区间快照；
 - `GET /admin/cache`：缓存条目（`file/etag/total_size/covered_bytes/extents/complete`）；
-- `DELETE /admin/cache/{file}?etag="…"`：淘汰单键或该文件全部 ETag；
-- `POST /admin/reset?cache=true&stats=true`：清空缓存与/或计数；
+- `DELETE /admin/cache/{file}?etag="…"`：淘汰单键或该文件全部 ETag。**清除与
+  在途补片是安全的**：清除会写入墓碑（generation），即使目标键从未入过缓存
+  （首次回源尚未返回）也生效；清除前已开始补片的请求只要源站校验通过，仍会
+  返回 `Range` 指定的正确字节（缓存部分取自清除前的快照，不再回读已删条目，
+  因此不会出现零字节填充），并按原合并预算/实际回源次数与字节数报告；但该次
+  补片**不会写回被清缓存**（`X-Cache-Commit: skipped-evicted`），随后首次取片
+  按冷缓存回源。只清某个 ETag 时其他 ETag 的条目与在途补片不受影响。
+- `POST /admin/reset?cache=true&stats=true`：清空缓存与/或计数（同样以全局
+  generation 阻止在途补片写回）。
 - `GET /healthz`、`GET /`：健康检查与路由说明。
 
 ### 5.3 源站与故障/换版控制面（本地测试源）
@@ -178,6 +193,10 @@ python3 -m pytest tests/ -q                         # 34 项测试
   `{"mode":"http500|bad_status|bad_range|short_body|bad_etag",
    "times":1,"skip":0,"file":"clip.mp4"?}`：对接下来的匹配 Range 请求注入故障
   （`skip` 可让前若干段放行、只杀第 N 段）；
+- `POST /control/hold`，体 `{"times":1,"skip":0,"file":"clip.mp4"?}` +
+  `POST /control/release`（`GET /control/hold` 查状态）：让匹配的 Range 请求
+  停在“已算出响应、尚未发送”处，供测试确定性地在补片进行中执行
+  `DELETE /admin/cache`；
 - `GET /control/state`、`GET /control/requests`：状态与逐请求日志（可独立核对
   缓存声称的回源 Range/次数）；`POST /control/reset`：清除注入/脚本/日志并回到
   各文件首个版本。
@@ -204,6 +223,13 @@ python3 -m pytest tests/ -q                         # 34 项测试
 6. 换版场景下，第二段 206 携带新版本 ETag → `etag_mismatch`，整次中止；旧 ETag
    条目的 extents 保持原样，可继续 HIT；客户端从源站版本清单拿到新 ETag 后
    重试同一窗口即成功，且新旧 ETag 缓存互不覆盖。
+7. **清除（eviction）与在途补片的交错**：`CacheStore` 为每个键维护
+   `(global, file, key)` 三代 generation。请求在规划补片前记录令牌；`DELETE`
+   （无论目标键是否已有条目）都会递增对应代，`commit_all` 提交前复核令牌，
+   不一致则抛 `CacheEvictedError` 且**不写任何字节**。因为清除没有删除锁对象
+   （避免在途请求与新请求各持一把锁并发执行），且响应正文由“清除前缓存的
+   快照 + 本次校验通过的源站字节”拼接，而非回读可能已被删除/重建的条目，
+   所以在途请求既不会返回零填充，也不会把已清字节重新写回。
 
 ## 7. 验证记录（本仓库在交付环境实际执行）
 
@@ -212,14 +238,14 @@ python3 -m pytest tests/ -q                         # 34 项测试
 
 | 验证 | 命令 | 结果 |
 | --- | --- | --- |
-| 核心逻辑 + 端到端自测（进程内双服务，120KB 夹具，随机端口） | `python3 scripts/selftest.py` | 退出码 0；**核心 16/16、场景 46/46 全部 PASS** |
-| pytest 全套（单元 + 集成 + 全场景 + 并发） | `python3 -m pytest tests/ -q` | **34 passed** |
-| 真实 TCP 双服务（默认 1MiB clip）跑断言式示例 | `python3 examples/api_example.py --origin 127.0.0.1:8081 --cache 127.0.0.1:8080` | 退出码 0；**46/46 PASS，`EXAMPLE OK`** |
+| 核心逻辑 + 端到端自测（进程内双服务，120KB 夹具，随机端口） | `python3 scripts/selftest.py` | 退出码 0；**核心 16/16、场景 62/62 全部 PASS** |
+| pytest 全套（单元 + 集成 + 全场景 + 并发 + 清除竞态 + 拼接） | `python3 -m pytest tests/ -q` | **53 passed** |
+| 真实 TCP 双服务（默认 1MiB clip）跑断言式示例 | `python3 examples/api_example.py --origin 127.0.0.1:8081 --cache 127.0.0.1:8080` | 退出码 0；**62/62 PASS，`EXAMPLE OK`** |
 | curl 逐步演示 | `bash examples/curl_walkthrough.sh` | 退出码 0；关键输出见下 |
-| 语法/打包 | `python3 -m compileall app examples scripts tests`；PyYAML 解析 compose | 全部通过；4 个服务定义解析正常 |
+| 并发示例（真实 TCP 双服务，1MiB clip） | `python3 examples/concurrency_example.py` | 退出码 0；**27/27 PASS，`CONCURRENCY EXAMPLE OK`** |
+| 语法/打包 | `python3 -m compileall app examples scripts tests`；PyYAML 解析 compose | 全部通过；5 个服务定义解析正常 |
 
 要求的三个重点自测均有对应断言且通过（`/tmp/selftest.log` 为完整日志）：
-
 - **部分命中**：冷取 `[0,1999]` → `MISS`/回源 1 次/2000B；重叠取
   `[1000,2999]` → `PARTIAL`/仅回源 `bytes=2000-2999`/1000B；再取
   `[0,2999]` → `HIT`/0 回源；源站日志核对 Range 序列精确一致；返回字节与
@@ -239,6 +265,25 @@ python3 -m pytest tests/ -q                         # 34 项测试
   失败时，已成功的第一段也不提交，原预置区间完好并可 HIT。合并预算：
   缝隙 1000B、预算 500 → 拆 2 段/多取 0；预算 1000 → 1 个合并请求/实收
   4000B/`X-Merge-Overfetch-Bytes: 1000`，且 5000 组随机规划用例满足预算不变量。
+- **清除与在途补片/首次回源交错**（`tests/test_eviction_races.py` 与场景
+  第 10 节；用源站 `/control/hold` 把回源响应停在发送前，确定性触发交错）：
+  - *首次回源尚未入缓存即清除*：`DELETE ?etag=e1` 返回 `removed_keys: 0` 但
+    墓碑生效；被清除前已开始的补片仍返回 206、`Content-Range` 正确、
+    `X-Origin-Requests: 1`、`X-Origin-Bytes: 4000`、字节与源站 oracle 相等，
+    `X-Cache-Commit: skipped-evicted`；缓存仍为空；随后同一请求按冷缓存回源
+    （MISS/1 次/4000B/`committed`）。
+  - *部分命中补片进行中清除整个文件*：已缓存 4000B + 回源 6000B 拼出
+    `bytes 0-9999` 的完整正确正文（`X-Cached-Requested-Bytes: 4000`、
+    `PARTIAL`、无零字节填充），但整次不写回（缓存为空），随后冷缓存 10000B。
+  - *合并预算交错*：合并跨度 `bytes=3000-6999`（含已缓存 1000B 缝隙）期间
+    清除，响应仍然 `X-Merge-Overfetch-Bytes: 1000 ≤ budget`、
+    `X-Origin-Requests: 1`、`X-Origin-Bytes: 4000`（含重取的 1000B 已缓存
+    字节），字节正确且未写回。
+  - *只清一个 ETag*：在途 e1 补片返回正确字节且不写回，e2 条目保留并继续
+    `HIT`/0 回源；源站日志确认合并只发了一次 `bytes=3000-6999`。
+  - 反向对照：把 `commit_all` 的令牌复核与 `evict` 的墓碑临时还原为旧逻辑
+    （负向实验，未入库），同样的交错会复现“重建条目 + 零填充”，如 4000B
+    缓存前缀被填成 4000 个 `\x00`。修复后该现象消失。
 
 curl 走查的关键真实响应（节选）：
 
@@ -275,7 +320,10 @@ X-Origin-Bytes: 9000
 ```
 
 并发测试：5 个相同冷区间请求并发，per-key 锁下源站只收到 1 次 Range、
-5 个客户端得到完全相同的 4000B。
+5 个客户端得到完全相同的 4000B。另有并发拖动示例（不同/重叠窗口一次并发，
+断言每个 206 精确且去重有效）；同一键“先到的首次回源被 hold、后到的请求排队
+等待”的交错也被覆盖：被清除前开始的那个请求返回正确字节但不写回
+（`skipped-evicted`），而 DELETE 之后才拿到锁的等待者按冷缓存正常回源并提交。
 
 ## 8. 完成内容与未完成项
 
@@ -287,12 +335,18 @@ X-Origin-Bytes: 9000
 - 回源段强制 206 并核对 ETag / Content-Range / 实收长度 / total 一致性；
 - 整次失败原子性（不提交本批）、旧缓存可用、失败计数与字节数（含失败尝试）
   通过响应头和 JSON 体返回；
+- **清除（DELETE）与在途补片的并发安全**：generation 墓碑覆盖“尚未入缓存的
+  首次回源”；清除前已开始的补片在源站校验通过后仍返回正确的 Range 字节、
+  遵守原合并预算并报告实际回源次数/字节数；该次补片不写回被清缓存，随后
+  首次取片为冷缓存回源；响应由“清除前缓存快照 + 已校验源站字节”拼接，
+  杜绝零字节填充；只清单个 ETag 时其他版本照常命中（含在途补片）；
 - 本地 HTTP 源：同名文件 v1/v2（真实 sha256 强 ETag、1MiB 确定性视频字节）、
-  立即换版与“第 N 段后脚本换版”、5 类故障注入、请求日志与控制 API；
+  立即换版与“第 N 段后脚本换版”、5 类故障注入、请求日志与控制 API，
+  以及用于确定性触发清除竞态的 `/control/hold` + `/control/release`；
 - Dockerfile + `docker-compose.yml`（origin/cache + demo/selftest profile、
   健康检查、非 root 用户、仅绑定回环端口）；
 - 可运行示例（断言式 `api_example.py` + `curl_walkthrough.sh` + `run_local.sh`）；
-- 16 项核心检查、46 项端到端断言、34 项 pytest，全部通过；真实 TCP 双服务
+- 16 项核心检查、62 项端到端断言、53 项 pytest，全部通过；真实 TCP 双服务
   与 curl 走查均已实际执行验证。
 
 **未完成 / 限制**

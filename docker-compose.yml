@@ -87,6 +87,24 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # Concurrent-client + DELETE-vs-inflight-backfill example.
+  concurrency:
+    image: gsb-video-cache:latest
+    build: .
+    profiles: ["demo"]
+    container_name: gsb-concurrency
+    command:
+      - python
+      - examples/concurrency_example.py
+      - --origin
+      - http://origin:8081
+      - --cache
+      - http://cache:8080
+    depends_on:
+      cache:
+        condition: service_healthy
+    restart: "no"
+
   # Full self-test: boots its own in-process origin+cache on ephemeral ports.
   selftest:
     image: gsb-video-cache:latest

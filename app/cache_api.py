@@ -32,7 +32,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .cache_store import CacheStore
+from .cache_store import CacheEvictedError, CacheStore
 from .interval import (
     canonical_etag,
     missing_runs,
@@ -56,6 +56,47 @@ def _metrics_headers(
     for key, value in extra.items():
         headers[key] = str(value)
     return headers
+
+
+def _assemble_range(
+    lo: int,
+    hi: int,
+    cached_chunks: list[tuple[int, int, bytes]],
+    fetched: list[tuple[int, int, bytes, int]],
+) -> bytes:
+    """Stitch cached and freshly verified chunks into exactly ``[lo, hi]``.
+
+    The result is built from snapshots taken by this request (never by
+    re-reading a possibly-evicted entry), so every returned byte is either a
+    cached byte that existed when the request was planned, or a byte just
+    verified against the pinned ETag at the origin.  Missing coverage raises
+    instead of silently zero-filling.
+    """
+    pieces = [(a, b, data) for a, b, data in cached_chunks]
+    pieces.extend((a, b, data) for a, b, data, _total in fetched)
+    pieces.sort(key=lambda item: item[0])
+
+    out = bytearray()
+    cursor = lo
+    for a, b, data in pieces:
+        start = max(a, lo)
+        end = min(b, hi)
+        if end < start or end < cursor:
+            continue  # entirely outside the window / already covered
+        if start > cursor:
+            raise ValueError(
+                f"gap in assembled range {cursor}-{start - 1} within {lo}-{hi}"
+            )
+        if start < cursor:  # overlapping piece: skip already-covered prefix
+            data = data[cursor - a :]
+            start = cursor
+        out += data[: end - start + 1]
+        cursor = max(cursor, end + 1)
+        if cursor > hi:
+            break
+    if cursor <= hi:
+        raise ValueError(f"gap in assembled range {cursor}-{hi} within {lo}-{hi}")
+    return bytes(out)
 
 
 def _error_response(
@@ -248,36 +289,41 @@ def build_cache_app(
 
         lock = store.lock_for(file, etag)
         async with lock:
+            # Capture the eviction generation *before* talking to the origin.
+            # A DELETE for this key / file (or a global clear) bumps the token,
+            # so a backfill that started before the delete can never materialise
+            # the cleared bytes afterwards.
+            token = store.generation(file, etag)
+
             entry = store.get(file, etag)
+            cached_total, cached_chunks = store.read_covered(file, etag, lo, hi)
 
             # Unsatisfiable against an already-known total size.
-            if entry is not None and entry.total_size is not None:
-                if hi >= entry.total_size:
-                    return web.Response(
-                        status=416,
-                        headers={
-                            "Content-Range": f"bytes */{entry.total_size}",
-                            **_metrics_headers(0, 0),
-                        },
-                        body=json.dumps(
-                            {
-                                "error": "range_not_satisfiable",
-                                "file": file,
-                                "etag": etag,
-                                "range": range_header,
-                                "total_size": entry.total_size,
-                            }
-                        ).encode(),
-                        content_type="application/json",
-                    )
+            if cached_total is not None and hi >= cached_total:
+                return web.Response(
+                    status=416,
+                    headers={
+                        "Content-Range": f"bytes */{cached_total}",
+                        **_metrics_headers(0, 0),
+                    },
+                    body=json.dumps(
+                        {
+                            "error": "range_not_satisfiable",
+                            "file": file,
+                            "etag": etag,
+                            "range": range_header,
+                            "total_size": cached_total,
+                        }
+                    ).encode(),
+                    content_type="application/json",
+                )
 
             extents = entry.extents if entry is not None else []
             missing = missing_runs(extents, lo, hi)
 
             # ---- Full hit: every requested byte is already cached ------
             if not missing:
-                assert entry is not None and entry.total_size is not None
-                body = store.slice(file, etag, lo, hi)
+                body = _assemble_range(lo, hi, cached_chunks, [])
                 metrics.record_success(
                     "HIT", 0, 0, len(body), requested_len
                 )
@@ -286,7 +332,7 @@ def build_cache_app(
                     body=body,
                     headers={
                         "ETag": etag,
-                        "Content-Range": f"bytes {lo}-{hi}/{entry.total_size}",
+                        "Content-Range": f"bytes {lo}-{hi}/{cached_total}",
                         "Accept-Ranges": "bytes",
                         "Cache-Control": "no-store",
                         **_metrics_headers(
@@ -297,6 +343,7 @@ def build_cache_app(
                                 "X-Cache": "HIT",
                                 "X-Fetch-Strategy": strategy,
                                 "X-Merge-Overfetch-Bytes": 0,
+                                "X-Cache-Commit": "not-needed",
                             },
                         ),
                     },
@@ -325,7 +372,7 @@ def build_cache_app(
             fetched: list[tuple[int, int, bytes, int]] = []
             origin_requests = 0
             origin_bytes = 0
-            expected_total = entry.total_size if entry is not None else None
+            expected_total = cached_total
             failure_detail: dict[str, Any] | None = None
 
             for index, (seg_lo, seg_hi) in enumerate(groups):
@@ -383,8 +430,16 @@ def build_cache_app(
                 )
 
             # ---- All segments verified: commit atomically --------------
+            # ``commit_all`` re-checks the eviction token captured above.  If
+            # the key was cleared while we were fetching, it commits nothing:
+            # the request still serves its freshly verified bytes below, but
+            # the cleared cache stays empty and the next request is a cold
+            # miss.
             try:
-                store.commit_all(file, etag, fetched)
+                store.commit_all(file, etag, fetched, token=token)
+                commit_state = "committed"
+            except CacheEvictedError:
+                commit_state = "skipped-evicted"
             except ValueError as exc:
                 metrics.record_error(origin_requests, origin_bytes)
                 return _error_response(
@@ -396,7 +451,23 @@ def build_cache_app(
                     headers={"X-Cache-Status": "ERROR"},
                 )
 
-            body = store.slice(file, etag, lo, hi)
+            # Build the response from the cache snapshot taken before the
+            # origin round-trip plus the verified origin bytes.  This never
+            # reads through an entry that may have been evicted mid-flight
+            # (which would otherwise return zero fill for cached positions).
+            try:
+                body = _assemble_range(lo, hi, cached_chunks, fetched)
+            except ValueError as exc:  # pragma: no cover - defensive
+                metrics.record_error(origin_requests, origin_bytes)
+                return _error_response(
+                    502,
+                    "cache_assembly_incomplete",
+                    origin_requests=origin_requests,
+                    origin_bytes=origin_bytes,
+                    detail={"error": str(exc), "committed": False},
+                    headers={"X-Cache-Status": "ERROR"},
+                )
+
             missing_bytes = sum(hi_s - lo_s + 1 for lo_s, hi_s in missing)
             cached_requested_bytes = requested_len - missing_bytes
             cache_status = (
@@ -409,9 +480,7 @@ def build_cache_app(
                 len(body),
                 requested_len,
             )
-            total_size = expected_total or (
-                entry.total_size if entry is not None else None
-            )
+            total_size = expected_total or cached_total
             return web.Response(
                 status=206,
                 body=body,
@@ -429,6 +498,7 @@ def build_cache_app(
                             "X-Fetch-Strategy": strategy,
                             "X-Merge-Overfetch-Bytes": overfetch,
                             "X-Cached-Requested-Bytes": cached_requested_bytes,
+                            "X-Cache-Commit": commit_state,
                         },
                     ),
                 },

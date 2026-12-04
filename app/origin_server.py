@@ -94,6 +94,22 @@ class FailureRule:
 
 
 @dataclass
+class HoldRule:
+    """Pause matching range requests until ``/control/release`` is called.
+
+    Used by the self-test/demo to stop a backfill *between* the origin
+    response and the cache commit, so ``DELETE /admin/cache/{file}`` can be
+    issued deterministically while a first fetch / patch is in flight.
+    """
+
+    remaining: int
+    file: str | None = None
+    skip: int = 0
+    reached: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
 class SwitchAction:
     file: str
     version: str
@@ -107,6 +123,7 @@ class OriginState:
     catalog: dict[str, list[Version]]
     active: dict[str, str] = field(default_factory=dict)
     failure: FailureRule | None = None
+    hold: HoldRule | None = None
     switches: list[SwitchAction] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
     total_raw_requests: int = 0
@@ -179,6 +196,39 @@ class OriginState:
             self.failure = None
         return mode
 
+    async def maybe_hold(self, file: str) -> None:
+        """Block this raw range request while a hold rule applies to it."""
+        rule = self.hold
+        if rule is None:
+            return
+        if rule.file is not None and rule.file != file:
+            return
+        if rule.skip > 0:
+            rule.skip -= 1
+            return
+        if rule.remaining <= 0:
+            self.hold = None
+            return
+        rule.remaining -= 1
+        rule.reached.set()
+        try:
+            await asyncio.wait_for(rule.release.wait(), timeout=30.0)
+        finally:
+            if rule.remaining <= 0:
+                self.hold = None
+
+    def arm_hold(self, times: int, file: str | None, skip: int) -> HoldRule:
+        rule = HoldRule(remaining=times, file=file, skip=skip)
+        self.hold = rule
+        return rule
+
+    def release_holds(self) -> bool:
+        rule = self.hold
+        if rule is None:
+            return False
+        rule.release.set()
+        return True
+
     def record(
         self,
         *,
@@ -226,6 +276,9 @@ class OriginState:
 
     def reset(self) -> None:
         self.failure = None
+        if self.hold is not None:
+            self.hold.release.set()
+        self.hold = None
         self.switches.clear()
         self.log.clear()
         self.seq = 0
@@ -257,6 +310,15 @@ class OriginState:
                 }
                 for a in self.switches
             ],
+            "hold": (
+                None
+                if self.hold is None
+                else {
+                    "remaining": self.hold.remaining,
+                    "file": self.hold.file,
+                    "skip": self.hold.skip,
+                }
+            ),
             "files": {
                 name: [
                     {
@@ -300,6 +362,8 @@ def build_origin_app(state: OriginState | None = None) -> web.Application:
                     "GET /control/requests",
                     "POST /control/version/{file} {\"version\": \"v2\"}",
                     "POST /control/fail {\"mode\": \"http500\", \"times\": 1}",
+                    "POST /control/hold {\"times\": 1, \"file\": \"clip.mp4\"} "
+                    "(then POST /control/release; GET reports status)",
                     "POST /control/script {\"actions\":[...]}",
                     "POST /control/reset",
                 ],
@@ -520,6 +584,11 @@ def build_origin_app(state: OriginState | None = None) -> web.Application:
             return response
 
         # ---- Happy path: exact 206 with strong ETag --------------------
+        # Deterministic interleaving hook for the eviction self-test: this
+        # blocks the *origin response* (already computed) before it is sent,
+        # so the cache request is parked mid-backfill and the test can issue
+        # DELETE /admin/cache/{file} while the fetch is provably in flight.
+        await state.maybe_hold(file)
         response = web.Response(
             status=206,
             body=slice_data,
@@ -644,6 +713,40 @@ def build_origin_app(state: OriginState | None = None) -> web.Application:
         state.reset()
         return web.json_response({"ok": True, "state": state.state_snapshot()})
 
+    async def control_hold(request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except Exception:
+            return _json_error(400, "invalid_json")
+        times = int(payload.get("times", 1))
+        skip = int(payload.get("skip", 0))
+        if not 1 <= times <= 100 or skip < 0 or skip > 1000:
+            return _json_error(400, "bad_times_or_skip")
+        file = payload.get("file")
+        if file is not None and file not in state.catalog:
+            return _json_error(404, "unknown_file", file=file)
+        state.arm_hold(times, file, skip)
+        return web.json_response(
+            {"ok": True, "hold": state.state_snapshot()["hold"]}
+        )
+
+    async def control_release(_request: web.Request) -> web.Response:
+        released = state.release_holds()
+        return web.json_response({"ok": True, "released": released})
+
+    async def control_hold_status(_request: web.Request) -> web.Response:
+        rule = state.hold
+        return web.json_response(
+            {
+                "armed": rule is not None,
+                "reached": rule is not None and rule.reached.is_set(),
+                "released": rule is not None and rule.release.is_set(),
+                "remaining": rule.remaining if rule is not None else 0,
+                "file": rule.file if rule is not None else None,
+                "skip": rule.skip if rule is not None else 0,
+            }
+        )
+
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/", index)
     app.router.add_get("/files/{file}/versions", versions)
@@ -654,6 +757,9 @@ def build_origin_app(state: OriginState | None = None) -> web.Application:
     app.router.add_post("/control/fail", control_fail)
     app.router.add_post("/control/script", control_script)
     app.router.add_post("/control/reset", control_reset)
+    app.router.add_post("/control/hold", control_hold)
+    app.router.add_get("/control/hold", control_hold_status)
+    app.router.add_post("/control/release", control_release)
     return app
 
 

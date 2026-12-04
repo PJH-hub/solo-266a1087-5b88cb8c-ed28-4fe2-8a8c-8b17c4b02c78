@@ -16,6 +16,7 @@ The same runner backs ``examples/api_example.py`` and ``scripts/selftest.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 
@@ -82,6 +83,33 @@ async def _call(
 def h_int(headers: aiohttp.CIMultiDictProxy[str], name: str) -> int | None:
     value = headers.get(name)
     return int(value) if value is not None else None
+
+
+def _blocking_get(
+    url: str, lo: int, hi: int, etag: str
+) -> tuple[int, aiohttp.CIMultiDictProxy[str], bytes]:
+    """Synchronous GET used only to be parked in a worker while it waits.
+
+    The request itself is still a normal async aiohttp request; we run it in a
+    thread so a test/demo coroutine can drive the origin's hold/release control
+    while the fetch is in flight, without needing two event loops.
+
+    The origin ``/control/hold`` pauses the *origin response*, so the cache
+    request is genuinely blocked mid-backfill; its status/headers/body are
+    captured once released.
+    """
+
+    async def _one() -> tuple[int, aiohttp.CIMultiDictProxy[str], bytes]:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url,
+                headers={"Range": f"bytes={lo}-{hi}", "If-Match": etag},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                body = await response.read()
+                return response.status, response.headers, body
+
+    return asyncio.run(_one())
 
 
 def _range_headers(lo: int, hi: int, etag: str, **extra: str) -> dict[str, str]:
@@ -741,7 +769,210 @@ async def run_scenario(
         )
 
         # ----------------------------------------------------------------
-        report.section("10. 协议校验：非法请求直接 400，不触达源站")
+        report.section("10. 清除与补片/首次回源交错（DELETE 竞态）")
+
+        async def _arm_hold(times: int = 1, skip: int = 0) -> bool:
+            _s, _h, _b, payload = await _call(
+                session,
+                "POST",
+                f"{origin}/control/hold",
+                json_body={"times": times, "skip": skip, "file": "clip.mp4"},
+            )
+            return _s == 200 and payload is not None and payload.get("ok")
+
+        async def _wait_held(timeout: float = 10.0) -> bool:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            while loop.time() < deadline:
+                _s, _h, _b, hs = await _call(
+                    session, "GET", f"{origin}/control/hold"
+                )
+                if hs and hs.get("reached"):
+                    return True
+                await asyncio.sleep(0.01)
+            return False
+
+        async def _release() -> bool:
+            _s, _h, _b, payload = await _call(
+                session, "POST", f"{origin}/control/release"
+            )
+            return payload is not None and payload.get("released")
+
+        async def _entries() -> list[dict]:
+            _s, _h, _b, payload = await _call(
+                session, "GET", f"{cache}/admin/cache"
+            )
+            return payload["entries"] if payload else []
+
+        # --- 10a. 首次回源尚未入缓存时清除单个 ETag ---------------------
+        await _call(session, "POST", f"{origin}/control/reset")
+        await _call(session, "POST", f"{cache}/admin/reset")
+        held_ok = await _arm_hold()
+        report.check("10a 已武装源站 hold（下一次 Range 回源停在发送前）", held_ok)
+        get_task = asyncio.create_task(
+            asyncio.to_thread(
+                _blocking_get, f"{cache}/cache/clip.mp4", 0, 3999, e1
+            )
+        )
+        report.check("10a 首次回源请求已停在源站", await _wait_held())
+        _s, _h, _b, deleted = await _call(
+            session, "DELETE", f"{cache}/admin/cache/clip.mp4?etag={e1}"
+        )
+        report.check(
+            "10a 清除前无缓存条目但墓碑生效（removed_keys=0）",
+            deleted is not None and deleted.get("removed_keys") == 0,
+            f"removed={deleted and deleted.get('removed_keys')}",
+        )
+        report.check("10a 已释放源站 hold", await _release())
+        status, hdr, body = await asyncio.wait_for(get_task, 15)
+        ok = (
+            status == 206
+            and hdr.get("Content-Range") == f"bytes 0-3999/{size}"
+            and hdr.get("X-Origin-Requests") == "1"
+            and hdr.get("X-Origin-Bytes") == "4000"
+            and body == oracle_v1[0:4000]
+            and hdr.get("X-Cache-Commit") == "skipped-evicted"
+        )
+        report.check(
+            "10a 被清除前已开始的补片仍返回正确 206/计数/无写回",
+            ok,
+            f"status={status} commit={hdr.get('X-Cache-Commit')} "
+            f"req={hdr.get('X-Origin-Requests')} bytes={hdr.get('X-Origin-Bytes')}",
+        )
+        report.check(
+            "10a 随后缓存为空（补片未写回被清缓存）",
+            await _entries() == [],
+        )
+        status, hdr, body, _err = await _call(
+            session,
+            "GET",
+            f"{cache}/cache/clip.mp4",
+            headers=_range_headers(0, 3999, e1),
+        )
+        report.check(
+            "10a 首次取片按冷缓存回源（MISS/1 次/4000B）",
+            status == 206
+            and hdr.get("X-Cache-Status") == "MISS"
+            and hdr.get("X-Cache-Commit") == "committed"
+            and h_int(hdr, "X-Origin-Requests") == 1
+            and hdr.get("X-Origin-Bytes") == "4000"
+            and body == oracle_v1[0:4000],
+            f"cache={hdr.get('X-Cache-Status')} commit={hdr.get('X-Cache-Commit')}",
+        )
+
+        # --- 10b. 部分命中补片进行中清除整个文件 -------------------------
+        await _call(session, "POST", f"{origin}/control/reset")
+        await _call(session, "POST", f"{cache}/admin/reset")
+        await _call(
+            session,
+            "GET",
+            f"{cache}/cache/clip.mp4",
+            headers=_range_headers(0, 3999, e1),
+        )
+        await _arm_hold()
+        get_task = asyncio.create_task(
+            asyncio.to_thread(_blocking_get, f"{cache}/cache/clip.mp4", 0, 9999, e1)
+        )
+        report.check("10b 部分命中补片已停在源站", await _wait_held())
+        _s, _h, _b, deleted = await _call(
+            session, "DELETE", f"{cache}/admin/cache/clip.mp4"
+        )
+        report.check(
+            "10b 整文件清除移除了已缓存的 e1 条目",
+            deleted is not None and deleted.get("removed_keys") == 1,
+            f"removed={deleted and deleted.get('removed_keys')}",
+        )
+        await _release()
+        status, hdr, body = await asyncio.wait_for(get_task, 15)
+        overfetch = hdr.get("X-Merge-Overfetch-Bytes")
+        ok = (
+            status == 206
+            and hdr.get("Content-Range") == f"bytes 0-9999/{size}"
+            and hdr.get("X-Cache-Status") == "PARTIAL"
+            and hdr.get("X-Cached-Requested-Bytes") == "4000"
+            and hdr.get("X-Origin-Requests") == "1"
+            and hdr.get("X-Origin-Bytes") == "6000"
+            and hdr.get("X-Cache-Commit") == "skipped-evicted"
+            and body == oracle_v1[0:10000]
+            and body[4000:5000] != b"\x00" * 1000
+        )
+        report.check(
+            "10b 已缓存 4000B + 回源 6000B 拼出完整正确区间（无零填充）",
+            ok,
+            f"status={status} cache={hdr.get('X-Cache-Status')} "
+            f"cached_req={hdr.get('X-Cached-Requested-Bytes')} "
+            f"req={hdr.get('X-Origin-Requests')} bytes={hdr.get('X-Origin-Bytes')}",
+        )
+        report.check("10b 清除后缓存为空（补片未写回）", await _entries() == [])
+
+        # --- 10c. 只清一个 ETag：其他版本照常命中 ------------------------
+        await _call(session, "POST", f"{origin}/control/reset")
+        await _call(session, "POST", f"{cache}/admin/reset")
+        await _call(
+            session,
+            "POST",
+            f"{origin}/control/version/clip.mp4",
+            json_body={"version": "v2"},
+        )
+        _s, _h, _b, body_v2 = await _call(
+            session, "GET", f"{cache}/cache/clip.mp4",
+            headers=_range_headers(4000, 4999, e2),
+        )
+        await _call(
+            session,
+            "POST",
+            f"{origin}/control/version/clip.mp4",
+            json_body={"version": "v1"},
+        )
+        await _call(
+            session, "GET", f"{cache}/cache/clip.mp4",
+            headers=_range_headers(0, 3999, e1),
+        )
+        await _arm_hold()
+        get_task = asyncio.create_task(
+            asyncio.to_thread(_blocking_get, f"{cache}/cache/clip.mp4", 0, 9999, e1)
+        )
+        report.check("10c e1 补片已停在源站", await _wait_held())
+        _s, _h, _b, deleted = await _call(
+            session, "DELETE", f"{cache}/admin/cache/clip.mp4?etag={e1}"
+        )
+        report.check(
+            "10c 仅清除 e1（removed_keys=1）",
+            deleted is not None and deleted.get("removed_keys") == 1,
+        )
+        await _release()
+        status, hdr, body = await asyncio.wait_for(get_task, 15)
+        report.check(
+            "10c e1 在途补片仍返回正确字节且未写回",
+            status == 206
+            and body == oracle_v1[0:10000]
+            and hdr.get("X-Cache-Commit") == "skipped-evicted",
+            f"status={status} commit={hdr.get('X-Cache-Commit')}",
+        )
+        entries = await _entries()
+        report.check(
+            "10c 缓存中已无 e1，但 e2 条目仍在",
+            all(e["etag"] != e1 for e in entries)
+            and any(e["etag"] == e2 for e in entries),
+            f"etags={[e['etag'][:14] for e in entries]}",
+        )
+        status, hdr, body, _err = await _call(
+            session,
+            "GET",
+            f"{cache}/cache/clip.mp4",
+            headers=_range_headers(4000, 4999, e2),
+        )
+        report.check(
+            "10c 其他版本 e2 照常命中（HIT/0 回源/字节正确）",
+            status == 206
+            and hdr.get("X-Cache-Status") == "HIT"
+            and h_int(hdr, "X-Origin-Requests") == 0
+            and body == oracle_v2[4000:5000],
+            f"cache={hdr.get('X-Cache-Status')}",
+        )
+
+        # ----------------------------------------------------------------
+        report.section("11. 协议校验：非法请求直接 400，不触达源站")
         bad_requests = [
             ("missing_range", f"{cache}/cache/clip.mp4",
              {"If-Match": e1}, None),
@@ -771,7 +1002,7 @@ async def run_scenario(
             )
 
         # ----------------------------------------------------------------
-        report.section("11. 按文件+ETag 区分：第二个文件独立缓存")
+        report.section("12. 按文件+ETag 区分：第二个文件独立缓存")
         _s, _h, _b, tr = await _call(
             session, "GET", f"{origin}/files/trailer.mp4/versions"
         )
@@ -807,7 +1038,7 @@ async def run_scenario(
         )
 
         if verbose:
-            report.section("12. 累计统计（响应计数的服务端对账）")
+            report.section("13. 累计统计（响应计数的服务端对账）")
             print(json.dumps(stats["stats"], indent=2, ensure_ascii=False))
 
     return report
