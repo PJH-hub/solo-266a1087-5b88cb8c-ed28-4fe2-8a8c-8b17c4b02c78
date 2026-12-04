@@ -1,0 +1,97 @@
+# GSB video-edge range cache — local two-service stack.
+#
+#   docker compose up --build            # origin + cache API (ports on localhost)
+#   docker compose --profile demo run --rm demo       # run guided API example
+#   docker compose --profile test run --rm selftest   # in-process full self-test
+#
+# The origin and cache both live on the compose network; host-published ports
+# let you run examples/curl_walkthrough.sh from the host.
+
+name: gsb-video-edge-cache
+
+services:
+  origin:
+    build: .
+    image: gsb-video-cache:latest
+    container_name: gsb-origin
+    command:
+      - python
+      - -m
+      - app.origin_server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+      - --clip-size
+      - "1048576"
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=3)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 2s
+    restart: unless-stopped
+
+  cache:
+    image: gsb-video-cache:latest
+    build: .
+    container_name: gsb-cache
+    command:
+      - python
+      - -m
+      - app.cache_api
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --origin
+      - http://origin:8081
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      origin:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 2s
+    restart: unless-stopped
+
+  # Guided, asserting end-to-end example against the running stack.
+  demo:
+    image: gsb-video-cache:latest
+    build: .
+    profiles: ["demo"]
+    container_name: gsb-demo
+    command:
+      - python
+      - examples/api_example.py
+      - --origin
+      - http://origin:8081
+      - --cache
+      - http://cache:8080
+    depends_on:
+      cache:
+        condition: service_healthy
+    restart: "no"
+
+  # Full self-test: boots its own in-process origin+cache on ephemeral ports.
+  selftest:
+    image: gsb-video-cache:latest
+    build: .
+    profiles: ["test"]
+    container_name: gsb-selftest
+    command: ["python", "scripts/selftest.py"]
+    restart: "no"
